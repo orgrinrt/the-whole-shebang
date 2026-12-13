@@ -8,6 +8,7 @@ diagnostics::findings    libs/diagnostics/findings.sh
 verify::digest           libs/verify/digest.sh
 host::fingerprint        libs/host/fingerprint.sh
 host::cooldown           libs/host/cooldown.sh
+host::service            libs/host/service.sh
 pkg::ensure              libs/pkg/ensure.sh
 pkg::recipes             libs/pkg/recipes.sh
 
