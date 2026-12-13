@@ -146,15 +146,19 @@ case "$1" in
         case "$x" in \"*) x="${x#\"}"; x="${x%%\"*}" ;; *) x="${x%% *}" ;; esac
         x="$(printf '%s' "$x" | sed 's/%%/%/g')"
         if [ ! -x "$x" ] && grep -q '^Type=exec' "$U/$2"; then
+            # The failed start is an unclean exit, so Restart=on-failure
+            # tries it again every RestartSec until the unit is stopped.
+            grep -q '^Restart=on-failure' "$U/$2" && : > "$S/retry.$2"
             printf 'Job for %s failed because the control process exited with error code.\n' "$2" >&2; exit 1
         fi
         : > "$S/active.$2"; exit 0 ;;
     disable)
-        u="$2"; [ "$2" = --now ] && { u="$3"; rm -f "$S/active.$u"; }
+        u="$2"; [ "$2" = --now ] && { u="$3"; rm -f "$S/active.$u" "$S/retry.$u"; }
         rm -f "$S/enabled.$u"; exit 0 ;;
     is-active)
         u="$3"; [ "$2" = --quiet ] || u="$2"
         if [ -f "$S/active.$u" ]; then printf 'active\n'; exit 0; fi
+        if [ -f "$S/retry.$u" ]; then printf 'activating\n'; exit 3; fi
         printf 'inactive\n'; exit 3 ;;
 esac
 exit 64
@@ -275,7 +279,7 @@ it_writes_a_unit_systemd_verifies() {
     while IFS= read -r a; do args+=("$a"); done < <(_s_args)
     args+=("$(printf 'a\nb')" "$(printf 'a\tb')")
     mkdir -p "$R/run" && chmod 700 "$R/run"
-    host_service_text systemd demo "x---y 50% %Q a\\b é" 1 1 '/usr/bin:/bin:/a%Qb:/c\d' ${args[@]+"${args[@]}"} > "$U/demo.service"
+    host_service_text systemd demo "x---y 50% %Q a\\b é $(printf '\357\267\260 \364\217\277\275')" 1 1 '/usr/bin:/bin:/a%Qb:/c\d' ${args[@]+"${args[@]}"} > "$U/demo.service"
     out="$(XDG_RUNTIME_DIR="$R/run" systemd-analyze verify --user "$U/demo.service" 2>&1 | grep -v 'system bus')"
     assert_empty "$out" "systemd-analyze objected to the unit"
     p="$R/o p/d\$x/50%"; mkdir -p "$p"; printf '#!/bin/sh\n' > "$p/run"; chmod +x "$p/run"
@@ -331,7 +335,7 @@ it_writes_an_agent_the_property_list_grammar_accepts() {
     _s_setup
     local args=() a d
     while IFS= read -r a; do args+=("$a"); done < <(_s_args)
-    args+=("$(printf 'a\nb')" "$(printf 'a\tb')" 'é')
+    args+=("$(printf 'a\nb')" "$(printf 'a\tb')" 'é' "$(printf '\357\267\260 \364\217\277\275')")
     for d in 'x---y' 'x--' '-' '--' 'a -- b' "$(printf 'a\n--b')" '<&>' 'é' ''; do
         host_service_text launchd demo "$d" 1 1 '/a:<b>&c' ${args[@]+"${args[@]}"} > "$R/agents/demo.plist"
         assert_ok xmllint --noout --nonet --dtdvalid "$_S_DTD" "$R/agents/demo.plist" 2>/dev/null
@@ -377,6 +381,29 @@ it_refuses_what_no_manager_can_be_given() {
         assert_fails host_service_text "$m" demo d 1 1 /bin /bin/true a "$bad"
     done 2>/dev/null
     assert_fails host_service_text upstart demo d 1 1 /bin /bin/true 2>/dev/null
+}
+
+#[test]
+# Bytes that iconv passes and that are still no character a manager takes are
+# refused in every field under both managers: a code point past U+10FFFF,
+# which XML and systemd both refuse, and the Unicode noncharacters (U+FDD0 to
+# U+FDEF and the last two code points of each plane), which systemd refuses.
+# The characters on either side of each range are taken.
+it_refuses_what_is_no_character_at_all() {
+    local m v bad
+    for m in systemd launchd; do
+        for v in '\364\220\200\200' '\365\200\200\200' '\367\277\277\277' '\357\277\276' '\357\277\277' \
+                 '\357\267\220' '\357\267\257' '\360\237\277\276' '\363\257\277\277' '\364\217\277\276' '\364\217\277\277'; do
+            bad="$(printf "a${v}b")"
+            assert_fails host_service_text "$m" demo "$bad" 1 1 /bin /bin/true
+            assert_fails host_service_text "$m" demo d 1 1 "/bin:$bad" /bin/true
+            assert_fails host_service_text "$m" demo d 1 1 /bin "/opt/$bad"
+            assert_fails host_service_text "$m" demo d 1 1 /bin /bin/true "$bad"
+        done 2>/dev/null
+        for v in '\357\267\217' '\357\267\260' '\357\277\275' '\360\237\277\275' '\364\217\277\275' '\302\205'; do
+            assert_ok host_service_text "$m" demo "$(printf "a${v}b")" 1 1 /bin /bin/true "$(printf "a${v}b")" >/dev/null
+        done
+    done
 }
 
 #[test]
@@ -451,14 +478,16 @@ it_fails_an_install_of_a_unit_off_the_user_path() {
 
 #[test]
 # A unit whose program cannot be started is a failed install with the
-# manager's words, and is left disabled rather than enabled and dead.
+# manager's words, and is left disabled and stopped, rather than enabled or
+# retried every RestartSec by Restart=on-failure.
 it_disables_a_unit_whose_start_failed() {
     _s_setup
     _s_unit "$R/no/such/program"
     host_service_install systemd demo "$U/demo.service"; assert_eq "$?" "1"
     assert_contains "$HOST_SERVICE_WHY" "control process exited"
-    assert_contains "$(_s_calls)" "systemctl --user disable demo.service"
+    assert_contains "$(_s_calls)" "systemctl --user disable --now demo.service"
     [ -f "$R/st/enabled.demo.service" ]; assert_ne "$?" "0" "the unit is still enabled"
+    [ -f "$R/st/retry.demo.service" ]; assert_ne "$?" "0" "a restart is still scheduled"
     _s_end
 }
 
