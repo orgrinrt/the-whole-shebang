@@ -347,11 +347,11 @@ it_names_the_file_for_the_manager() {
 it_puts_the_file_whole_with_its_directory_and_mode() {
     _s_setup
     local f="$R/deep/er/demo.service"
-    ( umask 077; printf 'new\n' | host_service_put "$f" ); assert_eq "$?" "0"
+    ( umask 077; host_service_put "$f" new ); assert_eq "$?" "0"
     assert_eq "$(cat "$f")" "new"
     assert_eq "$(ls -l "$f" | cut -c1-10)" "-rw-r--r--"
     : > "$R/blocker"
-    printf 'x\n' | host_service_put "$R/blocker/demo.service" 2>/dev/null; assert_eq "$?" "1"
+    host_service_put "$R/blocker/demo.service" x 2>/dev/null; assert_eq "$?" "1"
     assert_ne "$HOST_SERVICE_WHY" ""
     assert_empty "$(ls "$R/deep/er" | grep -v '^demo.service$')" "a temporary file was left beside it"
     _s_end
