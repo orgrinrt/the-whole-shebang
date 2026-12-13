@@ -8,28 +8,48 @@
 # One entry for what each machine's service manager calls its own: a systemd
 # user unit on Linux, a launchd agent on macOS. Either way the command starts
 # when the user's session does, is started again after a failed exit (and not
-# after a clean one), waits a given time between starts, and on a stop is sent
-# SIGTERM and given a given time to finish before it is killed. It runs at nice
-# 10 under both. A launchd agent is given the `Standard` process type, the
-# light limits on CPU and I/O macOS puts on any agent that names no type.
+# after a clean one), and on a stop is sent SIGTERM and given a given time to
+# finish before it is killed. The restart time is, under systemd, the wait
+# after an exit, and under launchd the shortest time between two starts. It
+# runs at nice 10 under both.
 #
-# Under systemd, install turns lingering on for the user, so the unit outlives
-# the login, and says in HOST_SERVICE_NOTE whether it could. Lingering belongs
-# to the user rather than to one service, so remove leaves it as it is;
-# `loginctl disable-linger` takes it back. A launchd agent goes into the GUI
-# login where there is one, and into the user's own domain where there is not,
-# as over ssh.
+# systemd. The unit is `Type=exec` (systemd 240 or later), so a program that
+# cannot be started is a failed start rather than a success. Install turns
+# lingering on for the user, so the unit outlives the login, and says in
+# HOST_SERVICE_NOTE whether it could. Lingering belongs to the user rather than
+# to one service, so remove leaves it as it is; `loginctl disable-linger`
+# takes it back.
+#
+# launchd, macOS 10.10 or later. What launchd.plist(5) and launchctl(1) carry,
+# and what this follows: an agent is by default of the Aqua session type,
+# loaded only once the user has logged in at the GUI; one of the Background
+# type may be loaded independently of a GUI login, and an agent's file applies
+# only to the session types it is limited to. A user domain may exist without
+# a logged-in user, and the GUI and user domains keep apart sets of services.
+# So the agent is limited to Background and always loaded into the user's own
+# domain, with or without a GUI login. The `Standard` process type is the same
+# as naming none: macOS puts light limits on its CPU and I/O.
+#
+# What the pages do not say, and so is not relied on: whether a Background
+# agent in the user domain is loaded again after a reboot, and whether a
+# bootout has finished when it returns. Install and remove therefore take the
+# label out of the GUI login and the user domain both, wherever `launchctl
+# print` answers for it, and wait until it no longer does, at most
+# HOST_SERVICE_SETTLE seconds. The state is read from the three-column
+# `launchctl list`, which lists one domain; an agent loaded and not listed
+# there is `unknown`.
 #
 # Every value a caller gives is written so the manager reads back the value it
-# was: quoted and escaped in a unit, `%` and `$` doubled where systemd would
-# expand them, escaped as XML text in an agent. What neither format can carry
-# is refused, with status 1 and the reason on standard error and in
-# HOST_SERVICE_WHY: a name other than letters, digits, `.`, `_` and `-` (not
-# first a `.` or `-`, at most 200 long), a time that is not whole seconds, a
-# stop time of 0 (which both managers take as waiting forever), a command that
-# is not an absolute path, a control character other than a tab or a newline,
-# and a description ending in a backslash. A description is one line: its tabs
-# and newlines become blanks.
+# was: quoted and escaped in a unit, `%` doubled where systemd expands it and
+# `$` doubled in the arguments, escaped as XML text in an agent. What neither
+# format can carry is refused, with status 1 and the reason on standard error
+# and in HOST_SERVICE_WHY: a name other than letters, digits, `.`, `_` and `-`
+# (not first a `.` or `-`, at most 200 long), a time that is not whole
+# seconds, a stop time of 0 (which both managers take as waiting forever), a
+# command that is not an absolute path, a control character other than a tab
+# or a newline, bytes that are not UTF-8 (checked with iconv where a value is
+# not plain ASCII), and a description ending in a backslash. A description is
+# one line: its tabs and newlines become blanks.
 #
 # `host_service_put` writes the file whole, mode 0644, making its directory;
 # `host_service_dir` names the one each manager reads per user.
@@ -60,7 +80,7 @@ HOST_SERVICE_WHY=""
 HOST_SERVICE_NOTE=""
 # One second of waiting. A function, so a test can count instead of sleep.
 HOST_SLEEP="${HOST_SLEEP:-sleep}"
-# Seconds an agent taken out is given to be gone before its new file is loaded.
+# Seconds an agent taken out is given to be gone; 10 where it is not a number.
 HOST_SERVICE_SETTLE="${HOST_SERVICE_SETTLE:-10}"
 
 #[pub]
@@ -111,12 +131,28 @@ _host_service_name_ok() {
     [ "${#1}" -le 200 ] || { _host_service_refuse "a name is at most 200 characters"; return 1; }
 }
 
-# 0 where <value> holds a control character other than a tab or a newline.
+# 0 where <value> holds a control byte other than a tab or a newline, in any
+# locale.
 _host_service_cntrl() {
-    local s
-    case "$1" in *[[:cntrl:]]*) ;; *) return 1 ;; esac
-    s="$(printf '%s' "$1" | tr -d '\t\n')"
-    case "$s" in *[[:cntrl:]]*) return 0 ;; esac
+    [ -n "$(printf '%s' "$1" | LC_ALL=C tr -d '\t\n -~\200-\377')" ]
+}
+
+# 0 where <value> is UTF-8; 2 where it holds bytes past ASCII and there is no
+# iconv to read them with.
+_host_service_utf8() {
+    [ -z "$(printf '%s' "$1" | LC_ALL=C tr -d '\000-\177')" ] && return 0
+    deps_has iconv || return 2
+    printf '%s' "$1" | deps_run iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1
+}
+
+_host_service_value_ok() { # <what> <value>
+    if _host_service_cntrl "$2"; then _host_service_refuse "a control character in $1"; return 1; fi
+    _host_service_utf8 "$2"
+    case $? in
+        0) return 0 ;;
+        2) _host_service_refuse "no iconv to check that $1 is UTF-8" ;;
+        *) _host_service_refuse "$1 is not UTF-8, which neither manager reads" ;;
+    esac
     return 1
 }
 
@@ -129,12 +165,11 @@ _host_service_check() {
     [ "$4" -ge 1 ] || { _host_service_refuse "a stop wait of 0 is waiting forever under both managers"; return 1; }
     case "$6" in /*) ;; *) _host_service_refuse "the command is an absolute path: [$6]"; return 1 ;; esac
     case "$2" in *\\) _host_service_refuse "a description cannot end in a backslash, which a unit reads as joining the next line"; return 1 ;; esac
-    v="$2"; _host_service_cntrl "$v" && { _host_service_refuse "a control character in the description"; return 1; }
-    v="$5"; _host_service_cntrl "$v" && { _host_service_refuse "a control character in the PATH"; return 1; }
-    shift 5
-    for v in "$@"; do
-        _host_service_cntrl "$v" && { _host_service_refuse "a control character in an argument"; return 1; }
-    done
+    _host_service_value_ok "the description" "$2" || return 1
+    _host_service_value_ok "the PATH" "$5" || return 1
+    _host_service_value_ok "the command" "$6" || return 1
+    shift 6
+    for v in "$@"; do _host_service_value_ok "an argument" "$v" || return 1; done
     return 0
 }
 
@@ -143,7 +178,8 @@ _host_service_check() {
 #   comment  XML comment: tabs and newlines as blanks, no `--`, no `-` last.
 #   desc     Description=: tabs and newlines as blanks, `%` doubled.
 #   env      inside the quotes of Environment=: C escapes, `%` doubled.
-#   exec     inside the quotes of an ExecStart= word: as env, and `$` doubled.
+#   cmd      the program of ExecStart=, which is never variable-expanded: as env.
+#   exec     an argument of ExecStart=: as env, and `$` doubled.
 _host_service_esc() { # <mode> <value>
     local mode="$1" s="$2" c o p="" out="" nl='
 ' tab='	'
@@ -154,11 +190,11 @@ _host_service_esc() { # <mode> <value>
             xml:'<') c='&lt;' ;;
             xml:'>') c='&gt;' ;;
             exec:'$') c='$$' ;;
-            exec:'\'|env:'\') c='\\' ;;
-            exec:'"'|env:'"') c='\"' ;;
-            exec:"$nl"|env:"$nl") c='\n' ;;
-            exec:"$tab"|env:"$tab") c='\t' ;;
-            exec:%|env:%|desc:%) c='%%' ;;
+            exec:'\'|cmd:'\'|env:'\') c='\\' ;;
+            exec:'"'|cmd:'"'|env:'"') c='\"' ;;
+            exec:"$nl"|cmd:"$nl"|env:"$nl") c='\n' ;;
+            exec:"$tab"|cmd:"$tab"|env:"$tab") c='\t' ;;
+            exec:%|cmd:%|env:%|desc:%) c='%%' ;;
             desc:"$nl"|desc:"$tab"|comment:"$nl"|comment:"$tab") c=' ' ;;
             comment:-) [ "$p" = - ] && c=' -' ;;
         esac
@@ -168,12 +204,13 @@ _host_service_esc() { # <mode> <value>
     printf '%s' "$out"
 }
 
-# One argument as a word of ExecStart=.
-_host_service_word() {
-    case "$1" in
+# One word of ExecStart=, in mode `cmd` for the program or `exec` for an
+# argument.
+_host_service_word() { # <mode> <value>
+    case "$2" in
         ';') printf '\\;' ;;
-        ''|*[[:space:]\"\'\\]*) printf '"'; _host_service_esc exec "$1"; printf '"' ;;
-        *) _host_service_esc exec "$1" ;;
+        ''|*[[:space:]\"\'\\]*) printf '"'; _host_service_esc "$1" "$2"; printf '"' ;;
+        *) _host_service_esc "$1" "$2" ;;
     esac
 }
 
@@ -182,7 +219,7 @@ _host_service_word() {
 # HOST_SERVICE_WHY, written nowhere, where a value cannot be carried.
 # Usage: host_service_text <manager> <name> <description> <restart s> <stop s> <PATH> <command> [<arg>...]
 host_service_text() {
-    local m="$1" name="$2" desc="$3" restart="$4" stop="$5" path="$6" a sep=""
+    local m="$1" name="$2" desc="$3" restart="$4" stop="$5" path="$6" a mode=cmd sep=""
     HOST_SERVICE_WHY=""
     case "$m" in systemd|launchd) ;; *) _host_service_refuse "no service manager [$m]"; return 1 ;; esac
     [ $# -ge 7 ] || { _host_service_refuse "no command to run"; return 1; }
@@ -192,10 +229,10 @@ host_service_text() {
         systemd)
             printf '[Unit]\n'
             if [ -n "$desc" ]; then printf 'Description='; _host_service_esc desc "$desc"; printf '\n'; fi
-            printf '\n[Service]\nType=simple\n'
+            printf '\n[Service]\nType=exec\n'
             if [ -n "$path" ]; then printf 'Environment="PATH='; _host_service_esc env "$path"; printf '"\n'; fi
             printf 'ExecStart='
-            for a in "$@"; do printf '%s' "$sep"; _host_service_word "$a"; sep=" "; done
+            for a in "$@"; do printf '%s' "$sep"; _host_service_word "$mode" "$a"; sep=" "; mode=exec; done
             printf '\nRestart=on-failure\nRestartSec=%s\nKillMode=mixed\nTimeoutStopSec=%s\nNice=10\n\n' "$restart" "$stop"
             printf '[Install]\nWantedBy=default.target\n' ;;
         launchd)
@@ -212,6 +249,7 @@ host_service_text() {
                 _host_service_esc xml "$path"
                 printf '</string>\n  </dict>\n'
             fi
+            printf '  <key>LimitLoadToSessionType</key>\n  <string>Background</string>\n'
             printf '  <key>RunAtLoad</key>\n  <true/>\n'
             printf '  <key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>\n'
             printf '  <key>ThrottleInterval</key>\n  <integer>%s</integer>\n' "$restart"
@@ -223,15 +261,16 @@ host_service_text() {
 }
 
 #[pub]
-# Writes <text> to <file> whole: into a file beside it, mode 0644, then moved
-# over it, making the directory first. 1 with HOST_SERVICE_WHY where it cannot.
+# Writes <text> to <file> whole: into a file of its own beside it, mode 0644,
+# then moved over it, making the directory first. 1 with HOST_SERVICE_WHY
+# where it cannot.
 # Usage: host_service_put <file> <text>
 host_service_put() {
     local dir tmp
     HOST_SERVICE_WHY=""
     case "$1" in */*) dir="${1%/*}" ;; *) dir=. ;; esac
     mkdir -p "${dir:-/}" 2>/dev/null || { _host_service_refuse "cannot make the directory $dir"; return 1; }
-    tmp="${dir}/.${1##*/}.$$"
+    tmp="$(mktemp "${dir:-}/.${1##*/}.XXXXXX" 2>/dev/null)" || { _host_service_refuse "cannot write in $dir"; return 1; }
     if ! printf '%s\n' "$2" > "$tmp" 2>/dev/null; then
         rm -f "$tmp"; _host_service_refuse "cannot write in $dir"; return 1
     fi
@@ -250,17 +289,34 @@ _host_service_run() {
     return 1
 }
 
-# The launchd domain of the user: the GUI login where there is one, else the
-# user's own domain.
-_host_service_domain() { # <uid>
-    if deps_run launchctl print "gui/$1" >/dev/null 2>&1; then printf 'gui/%s' "$1"
-    else printf 'user/%s' "$1"; fi
+# Takes agent <label> out of the GUI login and the user domain of <uid>,
+# wherever launchd answers for it, and waits until it no longer does. Sets the
+# caller's `gone` where it took one out.
+_host_service_takeout() { # <uid> <label>
+    local d target n settle="$HOST_SERVICE_SETTLE"
+    case "$settle" in ""|*[!0123456789]*) settle=10 ;; esac
+    for d in gui user; do
+        target="$d/$1/$2"
+        deps_run launchctl print "$target" >/dev/null 2>&1 || continue
+        _host_service_run launchctl bootout "$target" || return 1
+        gone="; the agent loaded before was taken out"
+        n=0
+        while deps_run launchctl print "$target" >/dev/null 2>&1; do
+            n=$(( n + 1 ))
+            if [ "$n" -gt "$settle" ]; then
+                HOST_SERVICE_WHY="$target is still loaded ${settle}s after its bootout"
+                return 1
+            fi
+            "$HOST_SLEEP" 1
+        done
+    done
+    return 0
 }
 
 _host_service_linger() {
     local who out
     deps_has loginctl || { HOST_SERVICE_NOTE="no loginctl, so no lingering: the service stops at logout"; return 0; }
-    who="${USER:-$(id -un)}"
+    who="$(id -un)"
     if out="$(deps_run loginctl enable-linger "$who" 2>&1)"; then
         HOST_SERVICE_NOTE="lingering is on for $who, so the service outlives the login"
     else
@@ -274,12 +330,13 @@ _host_service_linger() {
 # is left disabled. HOST_SERVICE_NOTE says what was done about lingering.
 # Usage: host_service_install <manager> <name> <file>
 host_service_install() {
-    local uid dom target n gone=""
+    local uid gone=""
     HOST_SERVICE_WHY="" HOST_SERVICE_NOTE=""
     _host_service_name_ok "$2" 2>/dev/null || return 1
     [ -f "$3" ] || { HOST_SERVICE_WHY="no file at $3"; return 1; }
     case "$1" in
         systemd)
+            # enable reads the file, and restart runs what the reload read.
             _host_service_run systemctl --user daemon-reload || return 1
             _host_service_run systemctl --user enable "$2.service" || return 1
             if ! _host_service_run systemctl --user restart "$2.service"; then
@@ -290,25 +347,11 @@ host_service_install() {
             _host_service_linger
             return 0 ;;
         launchd)
-            uid="$(id -u)"; dom="$(_host_service_domain "$uid")"; target="$dom/$2"
+            uid="$(id -u)"
+            _host_service_takeout "$uid" "$2" || return 1
             # A label disabled once stays so across boots, and is never loaded.
-            _host_service_run launchctl enable "$target" || return 1
-            # A label already loaded is refused a second bootstrap, and a
-            # bootout returns before the agent is gone.
-            if deps_run launchctl print "$target" >/dev/null 2>&1; then
-                _host_service_run launchctl bootout "$target" || return 1
-                gone="; the agent loaded before was taken out"
-                n=0
-                while deps_run launchctl print "$target" >/dev/null 2>&1; do
-                    n=$(( n + 1 ))
-                    if [ "$n" -gt "$HOST_SERVICE_SETTLE" ]; then
-                        HOST_SERVICE_WHY="$target is still loaded ${HOST_SERVICE_SETTLE}s after its bootout"
-                        return 1
-                    fi
-                    "$HOST_SLEEP" 1
-                done
-            fi
-            _host_service_run launchctl bootstrap "$dom" "$3" || { HOST_SERVICE_WHY="$HOST_SERVICE_WHY$gone"; return 1; }
+            _host_service_run launchctl enable "user/$uid/$2" || return 1
+            _host_service_run launchctl bootstrap "user/$uid" "$3" || { HOST_SERVICE_WHY="$HOST_SERVICE_WHY$gone"; return 1; }
             return 0 ;;
         *) HOST_SERVICE_WHY="no service manager $1"; return 1 ;;
     esac
@@ -320,7 +363,7 @@ host_service_install() {
 # is left where it was.
 # Usage: host_service_remove <manager> <name> <file>
 host_service_remove() {
-    local target
+    local gone=""
     HOST_SERVICE_WHY=""
     _host_service_name_ok "$2" 2>/dev/null || return 1
     case "$1" in
@@ -330,10 +373,7 @@ host_service_remove() {
             rm -f "$3" || { HOST_SERVICE_WHY="cannot remove $3"; return 1; }
             _host_service_run systemctl --user daemon-reload || return 1 ;;
         launchd)
-            target="$(_host_service_domain "$(id -u)")/$2"
-            if deps_run launchctl print "$target" >/dev/null 2>&1; then
-                _host_service_run launchctl bootout "$target" || return 1
-            fi
+            _host_service_takeout "$(id -u)" "$2" || return 1
             rm -f "$3" || { HOST_SERVICE_WHY="cannot remove $3"; return 1; } ;;
         *) HOST_SERVICE_WHY="no service manager $1"; return 1 ;;
     esac
@@ -341,11 +381,13 @@ host_service_remove() {
 
 #[pub]
 # One word: `running`, `stopped`, `not installed`, or `unknown` with status 1
-# where the manager cannot be asked. Under launchd it is read from the
-# three-column job list, whose PID column is `-` for a job not running.
+# where the manager cannot be asked. Under launchd an agent loaded in neither
+# domain is `stopped`; one loaded is read from the three-column job list, whose
+# PID column is `-` for a job not running, and is `unknown` where that list,
+# which shows one domain, does not hold it.
 # Usage: host_service_state <manager> <name> <file> -> "running"
 host_service_state() {
-    local out pid st label tab='	'
+    local out pid st label uid d loaded="" tab='	'
     _host_service_name_ok "$2" 2>/dev/null || return 1
     [ -f "$3" ] || { printf 'not installed\n'; return 0; }
     case "$1" in
@@ -357,6 +399,11 @@ host_service_state() {
                 *) printf 'stopped\n' ;;
             esac ;;
         launchd)
+            uid="$(id -u)"
+            for d in gui user; do
+                deps_run launchctl print "$d/$uid/$2" >/dev/null 2>&1 && loaded=1
+            done
+            [ -n "$loaded" ] || { printf 'stopped\n'; return 0; }
             out="$(deps_run launchctl list 2>/dev/null)" || { printf 'unknown\n'; return 1; }
             while IFS="$tab" read -r pid st label; do
                 [ "$label" = "$2" ] || continue
@@ -365,7 +412,7 @@ host_service_state() {
             done <<EOF
 $out
 EOF
-            printf 'stopped\n' ;;
+            printf 'unknown\n'; return 1 ;;
         *) return 1 ;;
     esac
 }
