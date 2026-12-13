@@ -47,7 +47,8 @@
 # (not first a `.` or `-`, at most 200 long), a time that is not whole
 # seconds, a stop time of 0 (which both managers take as waiting forever), a
 # command that is not an absolute path, a control character other than a tab
-# or a newline, bytes that are not UTF-8 (checked with iconv where a value is
+# or a newline, bytes that are not UTF-8 or are a code point past U+10FFFF or
+# a Unicode noncharacter (checked with iconv where a value is
 # not plain ASCII), and a description ending in a backslash. A description is
 # one line: its tabs and newlines become blanks.
 #
@@ -137,12 +138,26 @@ _host_service_cntrl() {
     [ -n "$(printf '%s' "$1" | LC_ALL=C tr -d '\t\n -~\200-\377')" ]
 }
 
-# 0 where <value> is UTF-8; 2 where it holds bytes past ASCII and there is no
-# iconv to read them with.
+# 0 where <value> is UTF-8 of characters both managers take; 2 where it holds
+# bytes past ASCII and there is no iconv to read them with.
+#
+# iconv passes two kinds that are still refused: a code point past U+10FFFF
+# (lead byte F4 then 90 to BF, or a lead byte F5 to FF), which is no XML
+# character, and the Unicode noncharacters U+FDD0 to U+FDEF and the last two
+# code points of each plane, which systemd takes for text that is not UTF-8.
+# They are found in the bytes written out in hex, so no locale bears on it.
 _host_service_utf8() {
+    local hex
     [ -z "$(printf '%s' "$1" | LC_ALL=C tr -d '\000-\177')" ] && return 0
     deps_has iconv || return 2
-    printf '%s' "$1" | deps_run iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1
+    printf '%s' "$1" | deps_run iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1 || return 1
+    hex=" $(printf '%s' "$1" | od -An -v -tx1 | tr -s ' \n' '  ') "
+    case "$hex" in
+        *" f4 "[9ab]?" "*|*" f"[56789abcdef]" "*) return 1 ;;
+        *" ef b7 "[9a]?" "*|*" ef bf b"[ef]" "*) return 1 ;;
+        *" f"[01234]" "[89ab]"f bf b"[ef]" "*) return 1 ;;
+    esac
+    return 0
 }
 
 _host_service_value_ok() { # <what> <value>
@@ -151,7 +166,7 @@ _host_service_value_ok() { # <what> <value>
     case $? in
         0) return 0 ;;
         2) _host_service_refuse "no iconv to check that $1 is UTF-8" ;;
-        *) _host_service_refuse "$1 is not UTF-8, which neither manager reads" ;;
+        *) _host_service_refuse "$1 is not UTF-8 of characters both managers take" ;;
     esac
     return 1
 }
@@ -340,7 +355,7 @@ host_service_install() {
             _host_service_run systemctl --user daemon-reload || return 1
             _host_service_run systemctl --user enable "$2.service" || return 1
             if ! _host_service_run systemctl --user restart "$2.service"; then
-                deps_run systemctl --user disable "$2.service" >/dev/null 2>&1 \
+                deps_run systemctl --user disable --now "$2.service" >/dev/null 2>&1 \
                     || HOST_SERVICE_WHY="$HOST_SERVICE_WHY; and it is still enabled"
                 return 1
             fi
