@@ -205,7 +205,7 @@ it_writes_every_argument_as_systemd_reads_it_back() {
     local t args=() a
     while IFS= read -r a; do args+=("$a"); done < <(_s_args)
     args+=("$(printf 'a\nb')" "$(printf 'a\tb')")
-    t="$(host_service_text systemd demo d 1 1 /bin "${args[@]}")"
+    t="$(host_service_text systemd demo d 1 1 /bin ${args[@]+"${args[@]}"})"
     assert_contains "$t" 'ExecStart=/bin/true x---y "a\"b" "a'"'"'b" a&b <a> 50%% $$HOME "a\\b" "a b" "" \; %%Q "a\nb" "a\tb"'
     assert_eq "$(printf '%s\n' "$t" | grep -c '^ExecStart')" "1"
 }
@@ -234,7 +234,7 @@ it_writes_a_unit_systemd_verifies() {
     local args=() a out
     while IFS= read -r a; do args+=("$a"); done < <(_s_args)
     mkdir -p "$R/run" && chmod 700 "$R/run"
-    host_service_text systemd demo "x---y 50% %Q a\\b" 1 1 '/usr/bin:/bin:/a%Qb:/c\d' "${args[@]}" > "$R/units/demo.service"
+    host_service_text systemd demo "x---y 50% %Q a\\b" 1 1 '/usr/bin:/bin:/a%Qb:/c\d' ${args[@]+"${args[@]}"} > "$R/units/demo.service"
     out="$(XDG_RUNTIME_DIR="$R/run" systemd-analyze verify --user "$R/units/demo.service" 2>&1 | grep -v 'system bus')"
     assert_empty "$out" "systemd-analyze objected to the unit"
     _s_end
@@ -269,7 +269,7 @@ it_writes_every_value_as_a_property_list_reads_it_back() {
     local t args=() a
     while IFS= read -r a; do args+=("$a"); done < <(_s_args)
     args+=("$(printf 'a\nb')")
-    t="$(host_service_text launchd demo "x---y-" 1 1 '/a b:<c>&d' "${args[@]}")"
+    t="$(host_service_text launchd demo "x---y-" 1 1 '/a b:<c>&d' ${args[@]+"${args[@]}"})"
     assert_contains "$t" "<!-- x- - -y-  -->"
     for a in 'x---y' 'a"b' "a'b" 'a&amp;b' '&lt;a&gt;' '50%' '$HOME' 'a\b' 'a b' '' ';' '%Q' "$(printf 'a\nb')" '/a b:&lt;c&gt;&amp;d'; do
         assert_contains "$t" "<string>$a</string>"
@@ -285,7 +285,7 @@ it_writes_an_agent_the_property_list_grammar_accepts() {
     local args=() a d
     while IFS= read -r a; do args+=("$a"); done < <(_s_args)
     for d in 'x---y' 'x--' '-' '--' 'a -- b' "$(printf 'a\n--b')" '<&>' ''; do
-        host_service_text launchd demo "$d" 1 1 '/a:<b>&c' "${args[@]}" > "$R/units/demo.plist"
+        host_service_text launchd demo "$d" 1 1 '/a:<b>&c' ${args[@]+"${args[@]}"} > "$R/units/demo.plist"
         assert_ok xmllint --noout --nonet --dtdvalid "$_S_DTD" "$R/units/demo.plist" 2>/dev/null
     done
     _s_end
